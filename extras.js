@@ -300,4 +300,117 @@ module.exports = function registerExtras(app, { supabase, fetchAll, logAction })
             res.status(500).json({ success: false, message: err.message });
         }
     });
+    // ---------------------------------------------------------------------
+// 5) ترتيب التصنيفات
+// ---------------------------------------------------------------------
+
+const sortCategories = (arr) =>
+    arr.map((c, i) => ({ c, i }))
+       .sort((a, b) => {
+           const x = a.c?.sort_order;
+           const y = b.c?.sort_order;
+
+           if (x != null && y != null) return (x - y) || (a.i - b.i);
+           if (x != null) return -1;
+           if (y != null) return 1;
+
+           return a.i - b.i;
+       })
+       .map(x => x.c);
+
+// عرض التصنيفات حسب الترتيب المحفوظ
+app.get(['/categories', '/api/categories'], (req, res, next) => {
+    const originalJson = res.json.bind(res);
+
+    res.json = (body) => {
+        try {
+            if (body?.success && Array.isArray(body.data)) {
+                body.data = sortCategories(body.data);
+            }
+        } catch (e) {
+            console.error('Category sorting error:', e.message);
+        }
+
+        return originalJson(body);
+    };
+
+    next();
+});
+
+// حفظ ترتيب التصنيفات
+app.post(['/categories/reorder', '/api/categories/reorder'], async (req, res) => {
+    try {
+        const ids = [...new Set(
+            (Array.isArray(req.body?.ids) ? req.body.ids : [])
+                .map(Number)
+                .filter(id => Number.isInteger(id) && id > 0)
+        )];
+
+        if (!ids.length || ids.length > 5000) {
+            return res.status(400).json({
+                success: false,
+                message: 'قائمة التصنيفات غير صالحة'
+            });
+        }
+
+        // التحقق من أن جميع المعرفات موجودة
+        const { data: categories, error: readError } =
+            await supabase.from('categories').select('id');
+
+        if (readError) throw readError;
+
+        const existing = new Set((categories || []).map(c => Number(c.id)));
+
+        if (ids.some(id => !existing.has(id))) {
+            return res.status(400).json({
+                success: false,
+                message: 'بعض التصنيفات غير موجودة، حدّث الصفحة وحاول مجدداً'
+            });
+        }
+
+        let failed = 0;
+        let firstError = '';
+
+        for (let i = 0; i < ids.length; i += 20) {
+            await Promise.all(ids.slice(i, i + 20).map(async (id, j) => {
+                const { error } = await supabase
+                    .from('categories')
+                    .update({ sort_order: i + j + 1 })
+                    .eq('id', id);
+
+                if (error) {
+                    failed++;
+                    if (!firstError) firstError = error.message;
+                }
+            }));
+        }
+
+        if (failed) {
+            return res.status(500).json({
+                success: false,
+                updated: ids.length - failed,
+                failed,
+                message: firstError
+            });
+        }
+
+        await logAction(
+            req.body?.operator_name,
+            'ترتيب التصنيفات',
+            `إعادة ترتيب ${ids.length} تصنيف`
+        );
+
+        return res.json({
+            success: true,
+            updated: ids.length,
+            failed: 0
+        });
+
+    } catch (err) {
+        return res.status(500).json({
+            success: false,
+            message: err.message
+        });
+    }
+});
 };
